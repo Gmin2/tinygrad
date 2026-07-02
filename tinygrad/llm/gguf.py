@@ -17,7 +17,7 @@ _GGML_NATIVE = {0: dtypes.float32, 1: dtypes.float16, 24: dtypes.int8, 25: dtype
                 26: dtypes.int32, 27: dtypes.int64, 28: dtypes.float64, 30: dtypes.bfloat16}
 
 # quant types {ggml_type: (number of elements, number of bytes)}
-_GGML_QUANT = {2:(32,18), 3:(32,20), 6:(32,22), 7:(32,24), 8:(32,34),
+_GGML_QUANT = {2:(32,18), 3:(32,20), 6:(32,22), 7:(32,24), 8:(32,34), 10:(256,84), 11:(256,110), 16:(256,66), 17:(256,74), 19:(256,50),
                12:(256,144), 13:(256,176), 14:(256,210), 18:(256,98), 21:(256,110), 22:(256,82), 23:(256,136), 39:(32,17), 41:(128,18)}
 
 def ggml_data_to_tensor(t: Tensor, n: int, ggml_type: int) -> Tensor:
@@ -54,6 +54,32 @@ def ggml_data_to_tensor(t: Tensor, n: int, ggml_type: int) -> Tensor:
       q = q_to_uint8(blocks[:,qh_off+4:], 4).bitcast(dtypes.int8) + qh * 16
       return q * d + (blocks[:,2:4].bitcast(dtypes.float16).cast(dtypes.float32) if ggml_type == 7 else -16 * d)
     if ggml_type == 8: return blocks[:,:2].bitcast(dtypes.float16).cast(dtypes.float32) * blocks[:,2:].bitcast(dtypes.int8)
+    # Q2_K: 256 elements per 84-byte block (scales:16, qs:64, d:2, dmin:2). 2-bit quants, 16 4-bit scale/min pairs.
+    if ggml_type == 10:
+      nb = blocks.shape[0]
+      d = blocks[:,80:82].bitcast(dtypes.float16).cast(dtypes.float32).reshape(nb,1,1,1,1)
+      dmin = blocks[:,82:84].bitcast(dtypes.float16).cast(dtypes.float32).reshape(nb,1,1,1,1)
+      sc = blocks[:,:16].reshape(nb,2,4,2)
+      sc4 = (sc & 0xF).cast(dtypes.float32).reshape(nb,2,4,2,1)
+      m4 = (sc >> 4).cast(dtypes.float32).reshape(nb,2,4,2,1)
+      qv = ((blocks[:,16:80].reshape(nb,2,1,2,16) >> (Tensor.arange(4)*2).reshape(1,1,4,1,1)) & 3).cast(dtypes.float32)
+      return (d*sc4*qv - dmin*m4).reshape(nb, 256)
+    # Q3_K: 256 elements per 110-byte block (hmask:32, qs:64, scales:12, d:2). 3-bit quants, 16 6-bit scales.
+    if ggml_type == 11:
+      nb = blocks.shape[0]
+      d = blocks[:,108:110].bitcast(dtypes.float16).cast(dtypes.float32).reshape(nb,1,1,1,1)
+      hmask = blocks[:,:32].reshape(nb,1,1,2,16)
+      q = blocks[:,32:96].reshape(nb,2,1,2,16)
+      a0,a1,a2 = blocks[:,96:100].bitcast(dtypes.uint32), blocks[:,100:104].bitcast(dtypes.uint32), blocks[:,104:108].bitcast(dtypes.uint32)
+      k1,k2 = 0x03030303, 0x0f0f0f0f
+      s0,s1 = (a0&k2)|(((a2>>0)&k1)<<4), (a1&k2)|(((a2>>2)&k1)<<4)
+      s2,s3 = ((a0>>4)&k2)|(((a2>>4)&k1)<<4), ((a1>>4)&k2)|(((a2>>6)&k1)<<4)
+      scales = s0.cat(s1,s2,s3,dim=1).bitcast(dtypes.uint8).bitcast(dtypes.int8).cast(dtypes.float32)
+      sc = (scales-32).reshape(nb,2,4,2,1)
+      q3 = (q >> (Tensor.arange(4)*2).reshape(1,1,4,1,1)) & 3
+      mbit = (Tensor.ones(1,dtype=dtypes.uint8) << (Tensor.arange(2).reshape(2,1)*4 + Tensor.arange(4).reshape(1,4)).cast(dtypes.uint8)).reshape(1,2,4,1,1)
+      hbit = ((hmask.cast(dtypes.uint8) & mbit) > 0).cast(dtypes.float32)
+      return (d * sc * (q3.cast(dtypes.float32) - 4.0*(1.0-hbit))).reshape(nb, 256)
      # Q4_K: 256 elements per 144-byte block (d:2, dmin:2, scales:12, qs:128)
      # Q5_K: 256 elements per 176-byte block (d:2, dmin:2, scales:12, qh:32, qs:128)
     if ggml_type in (12, 13):
@@ -70,6 +96,38 @@ def ggml_data_to_tensor(t: Tensor, n: int, ggml_type: int) -> Tensor:
       scales = blocks[:,192:208].bitcast(dtypes.int8).unsqueeze(-1).expand((-1, 16, 16)).reshape((-1, 256))
       d = blocks[:,-2:].bitcast(dtypes.float16).cast(dtypes.float32).expand((-1, 256))
       return d * (xl.bitwise_or(xh).bitcast(dtypes.int8) - 32).flatten(-2) * scales
+    if ggml_type == 16:  # IQ2_XXS: 66 bytes, 8 groups of [4 grid-idx bytes, uint32 scale+signs]
+      d = blocks[:, :2].bitcast(dtypes.float16).cast(dtypes.float32).reshape((-1, 1, 1, 1))
+      g = blocks[:, 2:66].reshape((-1, 8, 8))
+      aux1 = g[:, :, 4:8].contiguous().bitcast(dtypes.uint32).reshape((-1, 8))
+      db = d * (aux1.rshift(28).cast(dtypes.float32) + 0.5).reshape((-1, 8, 1, 1)) * 0.25
+      sign_idx = aux1.unsqueeze(-1).rshift(
+        Tensor([0, 7, 14, 21], device=t.device, dtype=dtypes.uint32)).bitwise_and(0x7F).reshape((-1, 32)).cast(dtypes.int32)
+      even_signs = Tensor([i | (0x80 if i.bit_count() % 2 else 0) for i in range(128)], dtype=dtypes.uint8, device=t.device)
+      signs = (q_to_uint8(even_signs[sign_idx].reshape((-1, 32, 1)), 1) == 0).where(1.0, -1.0).reshape((-1, 8, 4, 8))
+      grid = _ggml_iq_grid(t.device, _ggml.iq2xxs_grid, (256, 8))[g[:, :, 0:4].reshape((-1, 32))].reshape((-1, 8, 4, 8))
+      return (db * grid * signs).flatten(-3)
+    if ggml_type == 19:  # IQ1_S: 50 bytes, d(2), qs[32], qh[8]u16. signed grid + delta
+      d = blocks[:, :2].bitcast(dtypes.float16).cast(dtypes.float32).reshape((-1, 1))
+      qs = blocks[:, 2:34].reshape((-1, 8, 4))
+      qh = blocks[:, 34:50].contiguous().bitcast(dtypes.uint16).reshape((-1, 8))
+      dl = (d * (2 * (qh.rshift(12) & 7).cast(dtypes.float32) + 1)).reshape((-1, 8, 1, 1))
+      delta = ((qh & 0x8000) > 0).where(-0.125, 0.125).reshape((-1, 8, 1, 1))
+      hbits = (qh.unsqueeze(-1).rshift(Tensor([0, 3, 6, 9], device=t.device, dtype=dtypes.uint16)) & 7).cast(dtypes.int32)
+      gi = (qs.cast(dtypes.int32) | hbits.lshift(8)).reshape((-1, 32))
+      grid = _ggml_iq_grid(t.device, _ggml.iq1s_grid, (2048, 8))[gi]
+      grid = (grid > 127).where(grid - 256, grid).reshape((-1, 8, 4, 8))
+      return (dl * (grid + delta)).flatten(-3)
+    if ggml_type == 17:  # IQ2_XS: 74 bytes, d(2), qs[32]u16(64), scales[8]
+      d = blocks[:, :2].bitcast(dtypes.float16).cast(dtypes.float32).reshape((-1, 1, 1, 1))
+      q2 = blocks[:, 2:66].contiguous().bitcast(dtypes.uint16).reshape((-1, 8, 4))
+      sc = blocks[:, 66:74]
+      ls = Tensor.stack(sc & 0xF, sc & 0xF, sc.rshift(4), sc.rshift(4), dim=2).cast(dtypes.float32)
+      db = d * (0.5 + ls).reshape((-1, 8, 4, 1)) * 0.25
+      even_signs = Tensor([i | (0x80 if i.bit_count() % 2 else 0) for i in range(128)], dtype=dtypes.uint8, device=t.device)
+      signs = (q_to_uint8(even_signs[q2.rshift(9).reshape((-1, 32)).cast(dtypes.int32)].reshape((-1, 32, 1)), 1) == 0).where(1.0, -1.0).reshape((-1, 8, 4, 8))
+      grid = _ggml_iq_grid(t.device, _ggml.iq2xs_grid, (512, 8))[(q2 & 511).reshape((-1, 32))].reshape((-1, 8, 4, 8))
+      return (db * grid * signs).flatten(-3)
     if ggml_type == 18:
       d = blocks[:, :2].bitcast(dtypes.float16).cast(dtypes.float32).reshape((-1, 1, 1, 1))
       scale_words = blocks[:, 66:98].bitcast(dtypes.uint32)
