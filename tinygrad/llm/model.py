@@ -33,6 +33,41 @@ def pairwise_topk(x: Tensor, k: int) -> tuple[Tensor, Tensor]:
   sel = x.const_like(0).scatter(-1, cmp.sum(axis=-1).cast('int32'), vals)[:,:,n-k:].cast('int32')
   return x.gather(-1, sel), sel
 
+def topk_mask(x: Tensor, k: int, iters: int = 40) -> Tensor:
+  # additive top-k mask (0 keep / -inf drop) via threshold bisection, so it scales with no n x n table.
+  # finite lo (not -inf) so causal-masked rows don't end up all-kept
+  n = x.shape[-1]
+  if k >= n: return (x != -float("inf")).where(x.const_like(0.0), x)
+  hi = x.max(axis=-1, keepdim=True)
+  lo = (x != -float("inf")).where(x, hi).min(axis=-1, keepdim=True)
+  for _ in range(iters):
+    mid = (lo + hi) * 0.5
+    too_many = (x >= mid).sum(axis=-1, keepdim=True) > k
+    hi, lo = too_many.where(hi, mid), too_many.where(mid, lo)
+  return (x >= lo).where(x.const_like(0.0), x.const_like(-float("inf")))
+
+def topk_indices(x: Tensor, k: int) -> Tensor:
+  # exact top-k indices via an index-carrying bitonic sort. sort's own index path is O(n^2) and scatter is slow, so route indices here.
+  ndim = len(x.shape); dim = ndim - 1
+  orig = int(x.shape[dim]); ns = max(1, (orig-1).bit_length()); N = 1 << ns
+  v = x.pad(tuple((0, N-orig) if i==dim else (0,0) for i in range(ndim)), value=float("-inf"))
+  idx = Tensor.arange(N, dtype='int32').reshape(*([1]*(ndim-1)), N).expand(*x.shape[:-1], N).contiguous()
+  v, idx = v.unflatten(dim, (2,)*ns), idx.unflatten(dim, (2,)*ns)
+  for stage in range(1, ns+1):
+    if stage != ns:  # crossover flip so the bitonic boxes line up
+      cd, fd = dim + ns - stage - 1, tuple(-i for i in range(1, stage+1+(ndim-dim)))
+      vb, vg = v.split(1, cd); ib, ig = idx.split(1, cd)
+      v, idx = vb.cat(vg.flip(fd), dim=cd).contiguous(), ib.cat(ig.flip(fd), dim=cd).contiguous()
+    for ss in range(stage-1, -1, -1):  # compare-exchange, routing the index with the same decision as the value
+      pd = dim + ns - ss - 1
+      vt, vbm = v.split(1, pd); it, ibm = idx.split(1, pd); ge = vt >= vbm
+      v = ge.where(vt, vbm).cat(ge.where(vbm, vt), dim=pd).contiguous()
+      idx = ge.where(it, ibm).cat(ge.where(ibm, it), dim=pd).contiguous()
+    if stage != ns:
+      vb, vfg = v.split(1, cd); ib, ifg = idx.split(1, cd)
+      v, idx = vb.cat(vfg.flip(fd), dim=cd), ib.cat(ifg.flip(fd), dim=cd)
+  return idx.flatten(dim, dim+ns-1)[..., :k]
+
 @dataclass(frozen=True)
 class SSMConfig:
   conv_kernel: int
@@ -71,6 +106,10 @@ class TransformerConfig:
   routed_scaling_factor: float = 1.0
   qkv_bias: bool = False
   expert_bias: bool = False
+  index_n_heads: int = 0
+  index_head_dim: int = 0
+  index_top_k: int = 0
+  full_indexer_layers: tuple = ()  # DSA IndexShare: layer idxs that own an indexer; others reuse the prior full layer's top-k
 
 class FFNBlock:
   def __init__(self, config:TransformerConfig):
@@ -189,10 +228,19 @@ class TransformerBlock(FFNBlock):
       self.cache_kv = Tensor.empty(2, x.shape[0], self.config.n_kv_heads, self.config.max_context, self.config.head_dim, device=x.device)
       self.freqs_cis = precompute_freqs_cis(self.config.rope_dim, self.config.max_context, self.config.rope_theta, device=x.device)
 
+class LightningIndexer:
+  # DSA lightning indexer (DeepSeek/GLM-5.2). attribute names match the GGUF blk.N.indexer.* tensors.
+  def __init__(self, config:TransformerConfig):
+    self.attn_q_b = nn.Linear(config.q_lora_rank, config.index_n_heads * config.index_head_dim, bias=False)
+    self.attn_k = nn.Linear(config.dim, config.index_head_dim, bias=False)
+    self.k_norm = nn.LayerNorm(config.index_head_dim)
+    self.proj = nn.Linear(config.dim, config.index_n_heads, bias=False)
+
 class MLATransformerBlock(FFNBlock):
   def __init__(self, config:TransformerConfig):
     super().__init__(config)
     qk_nope_head_dim = config.head_dim - config.rope_dim
+    if config.index_top_k and config.q_lora_rank > 0: self.indexer = LightningIndexer(config)
     if config.q_lora_rank > 0:
       self.attn_q_a = nn.Linear(config.dim, config.q_lora_rank, bias=False)
       self.attn_q_a_norm = nn.RMSNorm(config.q_lora_rank, config.norm_eps)
@@ -208,7 +256,10 @@ class MLATransformerBlock(FFNBlock):
   def _attention(self, x:Tensor, start_pos:int|UOp) -> Tensor:
     B, T, _ = x.shape
     q_nope_head_dim = self.config.head_dim - self.config.rope_dim
-    q_proj = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x))) if self.config.q_lora_rank > 0 else self.attn_q(x)
+    if self.config.q_lora_rank > 0:
+      q_lat = self.attn_q_a_norm(self.attn_q_a(x))
+      q_proj = self.attn_q_b(q_lat)
+    else: q_proj = self.attn_q(x)
     q = q_proj.reshape(B, T, self.config.n_heads, self.config.head_dim).transpose(1, 2)
     q_nope, q_rope = q[..., :q_nope_head_dim], q[..., q_nope_head_dim:]
     q = (q_nope @ self.attn_k_b["weight"].transpose(-1, -2)).cat(apply_rope(q_rope, self.freqs_cis[start_pos:start_pos+T]), dim=-1)
@@ -227,6 +278,19 @@ class MLATransformerBlock(FFNBlock):
       if resolve(T != 1) else None
     attn = q @ k.transpose(-1, -2) * (1.0 / self.config.head_dim ** 0.5)
     if mask is not None: attn = attn + mask
+    if hasattr(self, "indexer"):
+      # lightning indexer score = sum_j w_j * relu(q_j . k) * head_dim**-0.5, then keep top-k (masking form for now)
+      Hi, Di, rd = self.config.index_n_heads, self.config.index_head_dim, self.config.rope_dim
+      iq = self.indexer.attn_q_b(q_lat).reshape(B, T, Hi, Di).transpose(1, 2)   # (B,Hi,T,Di)
+      iq = apply_rope(iq[..., :rd], self.freqs_cis[start_pos:start_pos+T]).cat(iq[..., rd:], dim=-1)  # rope first rd dims (half-split)
+      ik_cur = self.indexer.k_norm(self.indexer.attn_k(x))                       # one shared key per token (MQA)
+      ik = Tensor(self.cache_index_k.uop.after(self.cache_index_k[:, start_pos:start_pos+T, :].uop.store(ik_cur.uop)))[:, 0:start_pos+T, :]
+      ik = ik.reshape(B, 1, start_pos+T, Di)
+      ik = apply_rope(ik[..., :rd], self.freqs_cis[0:start_pos+T]).cat(ik[..., rd:], dim=-1)          # (B,1,S,Di)
+      w = (self.indexer.proj(x) * (Hi ** -0.5)).transpose(1, 2).unsqueeze(-1)    # (B,Hi,T,1) per-head weights
+      iscore = ((iq @ ik.transpose(-1, -2)).relu() * w).sum(axis=1) * (Di ** -0.5)  # (B,T,S)
+      if mask is not None: iscore = iscore + mask.reshape(1, T, -1)
+      attn = attn + topk_mask(iscore, self.config.index_top_k).reshape(B, 1, T, -1)
     attn = attn.softmax(-1)
     attn = ((attn @ v) @ self.attn_v_b["weight"].transpose(-1, -2)).transpose(1, 2).reshape(B, T, -1)
     return self.attn_output(attn)
@@ -235,6 +299,8 @@ class MLATransformerBlock(FFNBlock):
     if not hasattr(self, "cache_k"):
       self.cache_k = Tensor.empty(x.shape[0], 1, self.config.max_context, self.config.kv_lora_rank + self.config.rope_dim, device=x.device)
       self.freqs_cis = precompute_freqs_cis(self.config.rope_dim, self.config.max_context, self.config.rope_theta, device=x.device)
+      if hasattr(self, "indexer"):
+        self.cache_index_k = Tensor.empty(x.shape[0], self.config.max_context, self.config.index_head_dim, device=x.device)
 
 class GatedDeltaNetBlock(FFNBlock):
   def __init__(self, config:TransformerConfig, ssm:SSMConfig):
@@ -298,8 +364,11 @@ class Transformer:
     dense_config = replace(config, num_experts=0, num_experts_per_tok=0, shared_expert_dim=0, hidden_dim=config.dense_hidden_dim or config.hidden_dim)
     if config.ssm: config = replace(config, qk_norm=config.head_dim)
     block_cls = MLATransformerBlock if config.kv_lora_rank > 0 else TransformerBlock
+    def _blk_cfg(i):  # DSA IndexShare: only "full" layers own an indexer; shared layers get index_top_k=0 (no indexer)
+      c = dense_config if i < config.leading_dense_blocks else config
+      return replace(c, index_top_k=0) if config.index_top_k and config.full_indexer_layers and i not in config.full_indexer_layers else c
     self.blk:list[FFNBlock] = [GatedDeltaNetBlock(config, config.ssm) if config.ssm and (i+1) % config.full_attention_interval != 0 else
-                               block_cls(dense_config if i < config.leading_dense_blocks else config) for i in range(config.num_blocks)]
+                               block_cls(_blk_cfg(i)) for i in range(config.num_blocks)]
     self.token_embd  = nn.Embedding(config.vocab_size, config.dim)
     self.output_norm = nn.RMSNorm(config.dim, config.norm_eps)
     self.output = nn.Linear(config.dim, config.vocab_size, bias=False)
@@ -339,8 +408,11 @@ class Transformer:
     ssm = None
     if arch in ('qwen35', 'qwen35moe'):
       ssm = SSMConfig(**{k: kv[f'{arch}.ssm.{k}'] for k in ('conv_kernel','state_size','group_count','time_step_rank','inner_size')})
-    if arch in ('qwen35', 'qwen35moe', 'glm4moe'):
+    if arch in ('qwen35', 'qwen35moe', 'glm4moe', 'glm-dsa'):
       state_dict = {k.replace('post_attention_norm', 'ffn_norm'):v for k,v in state_dict.items()}
+    # glm-dsa: by default drop the indexer weights and run dense MLA. DSA=1 keeps them for sparse attention.
+    if arch == 'glm-dsa' and not getenv("DSA"):
+      state_dict = {k:v for k,v in state_dict.items() if 'index' not in k}
 
     kv_lora_rank = kv.get(f'{arch}.attention.kv_lora_rank', 0)
     head_dim = kv.get(f'{arch}.attention.key_length_mla', kv.get(f'{arch}.attention.key_length', kv[f'{arch}.embedding_length'] // n_heads))
@@ -380,7 +452,12 @@ class Transformer:
       routed_scaling_factor=kv.get(f'{arch}.expert_weights_scale', 1.0), attn_output_gate=arch in ('qwen35', 'qwen35moe'), ssm=ssm,
       full_attention_interval=kv.get(f'{arch}.full_attention_interval', 0),
       qkv_bias='blk.0.attn_q.bias' in state_dict,
-      expert_bias=f"blk.{kv.get(f'{arch}.leading_dense_block_count', 0)}.exp_probs_b.bias" in state_dict)
+      expert_bias=f"blk.{kv.get(f'{arch}.leading_dense_block_count', 0)}.exp_probs_b.bias" in state_dict,
+      index_n_heads=kv.get(f'{arch}.attention.indexer.head_count', 0) if getenv("DSA") else 0,
+      index_head_dim=kv.get(f'{arch}.attention.indexer.key_length', 0),
+      index_top_k=kv.get(f'{arch}.attention.indexer.top_k', 0) if getenv("DSA") else 0,
+      full_indexer_layers=tuple(i for i in range(kv[f'{arch}.block_count'] - kv.get(f'{arch}.nextn_predict_layers', 0))
+                                if f'blk.{i}.indexer.attn_k.weight' in state_dict) if getenv("DSA") else ())
     model = Transformer(config)
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)  # NOTE: rope_freqs.weight (32,) is unused
     # NOTE: without this contiguous, it unpacks the weights from the model every time. we shouldn't need this, but for now it's faster
